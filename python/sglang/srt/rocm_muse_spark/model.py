@@ -111,6 +111,7 @@ from sglang.srt.rocm_muse_spark.layers import (
     QKVOGateParallelLinear,
 )
 from sglang.srt.rocm_muse_spark.muse_qk_norm import fused_qk_norm, qk_norm_supported
+from sglang.srt.rocm_muse_spark import tlx_tp_moe
 from sglang.srt.rocm_muse_spark.sequence_parallel import (
     SPShape,
     prepare_ulysses,
@@ -802,10 +803,12 @@ class MuseSpark1xAttention(nn.Module):
         reduce: bool = True,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         o_proj_out: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
         """``x_fp8`` = (per-row FP8 copy, scales) of ``hidden_states`` from the boundary kernel: the QKV projection
         runs on the FP8 weight copy when both exist for this width. ``o_proj_out``: write this rank's output
-        projection partial (no reduction) into this buffer and return it."""
+        projection partial (no reduction) into this buffer and return it. ``skip_o_proj`` returns the output
+        projection's input (this rank's heads after the output norm and gate)."""
         if hidden_states.shape[0] == 0:
             return hidden_states
         prefill_fp8 = _prefill_fp8_rows(forward_batch, hidden_states.shape[0])
@@ -906,6 +909,8 @@ class MuseSpark1xAttention(nn.Module):
             )
         else:
             output = self._fused_o_norm_gate.forward(output, o_gate)
+        if skip_o_proj:
+            return output
         o_fp8 = self.o_proj.small_m_fp8_weight if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
@@ -1792,6 +1797,19 @@ class MuseSpark1xDecoderLayer(nn.Module):
         attn_input = (
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
+        if tlx_tp_moe.K2 and tlx_tp_moe.applies(
+            self, attn_input.shape[0], forward_batch, sp, ffn_boundary
+        ):
+            return tlx_tp_moe.forward(
+                self,
+                positions,
+                stream,
+                attn_input,
+                forward_batch,
+                ffn_boundary,
+                pre_norm_dtype,
+                attn_input_fp8,
+            )
         prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0])
         if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
@@ -1864,6 +1882,18 @@ class MuseSpark1xDecoderLayer(nn.Module):
         else:
             ffn_input, stream, _ = self._fused_attn_boundary.forward(
                 stream, attn_output, branch_dtype=torch.bfloat16
+            )
+        if (
+            tlx_tp_moe.TPMOE
+            and sp is None
+            and ffn_boundary is not None
+            and forward_batch.forward_mode.is_decode()
+            and tlx_tp_moe.k3_applies(self, ffn_input.shape[0])
+        ):
+            # SGLANG_MUSE_TLX_TPMOE: the routing as above, then tpmoe_mxfp4 runs the tensor-parallel experts,
+            # the unpooler, its all-reduce and the FFN boundary in one launch.
+            return tlx_tp_moe.forward_k3(
+                self, stream, ffn_input, ffn_input_fp8, ffn_boundary, pre_norm_dtype
             )
         if (
             sp is None
@@ -2681,6 +2711,8 @@ class MuseSparkTextForCausalLM(nn.Module):
                 self.model.layers[0].self_attn.o_proj.weight.shape[0],
                 get_parallel().tp_group.device_group,
             )
+        # Before the a4w4 copies replace the stored expert layout, which the TP expert slices are cut from.
+        tlx_tp_moe.prepare(self)
         if mxfp4_moe.GFX1250_A8W4:
             for moe in moe_layers:
                 if isinstance(moe.experts, MuseSpark1xMxfp4Experts):
@@ -2745,6 +2777,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             ensure = getattr(op, "_ensure_cached_weights", None)
             if ensure is not None:
                 ensure(torch.bfloat16)
+        tlx_tp_moe.finalize_prepare(self)
 
 
 __all__ = [

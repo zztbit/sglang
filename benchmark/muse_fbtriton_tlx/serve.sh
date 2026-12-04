@@ -11,7 +11,6 @@ STOCK_IMAGE=${STOCK_IMAGE:-docker.io/lmsysorg/sglang-rocm@sha256:2648b731edd8c22
 TLX_IMAGE=${TLX_IMAGE:-muse-fbtriton-tlx}
 # TLX switches (all off by default in SGLang): every TLX kernel of the post; see README.md for the mapping.
 TLX_SWITCHES=(
-  SGLANG_TLX_MOE_A16W4=1          # moe_mxfp4_a16w4 + decode engine
   SGLANG_TLX_MOE_FRONT=1          # moe_router_topk_align
   SGLANG_TLX_ROUTER_GEMM=1        # router_gemm
   SGLANG_TLX_PREFILL_ATTN=1       # paged attention prefill, FP8 K/V
@@ -22,6 +21,8 @@ TLX_SWITCHES=(
   SGLANG_TLX_NORM_RESIDUAL_NORM=1 # norm_residual_norm, rmsnorm
   SGLANG_TLX_MM=1                 # mm decode plans (o_proj, pooler, unpooler)
   SGLANG_TLX_ALL_REDUCE=1         # all_reduce + cooperative boundary
+  SGLANG_MUSE_TLX_TPMOE=1         # tpmoe_mxfp4: TP experts + FFN boundary, decode 1-64 rows
+  SGLANG_MUSE_TLX_UNIT_ORDER=count
 )
 case $CFG in
   stock) IMAGE=$STOCK_IMAGE; SW=() ;;

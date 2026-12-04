@@ -4,7 +4,8 @@
 #   docker build -f benchmark/muse_fbtriton_tlx/Dockerfile -t muse-fbtriton-tlx .
 ARG BASE=docker.io/lmsysorg/sglang-rocm@sha256:2648b731edd8c2228d4eb636b251fb0dd1fb0124ef817e37f5a9377966cbec58
 FROM ${BASE}
-ARG TRITON_REF=0e44fb48d67eef694da3b828f68cc7b4a6bcb8c7
+# main of 2026-12-04: includes tlx.ops.tpmoe_mxfp4 (#5558-#5561)
+ARG TRITON_REF=1cca9bb358aefb36e67860e006192d10eb8202e0
 RUN pip uninstall -y triton triton-rocm pytorch-triton-rocm; \
     pip install setuptools wheel "cmake>=3.20,<4.0" "ninja>=1.11.1" nanobind==2.10.2 lit pybind11
 RUN git clone https://github.com/facebookexperimental/triton.git /opt/triton && \

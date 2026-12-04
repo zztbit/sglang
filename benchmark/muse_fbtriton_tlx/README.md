@@ -9,9 +9,9 @@ for `amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4` on one node of 8 GPUs (TP8/EP8).
 | | Stock | TLX |
 |---|---|---|
 | Image | `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261203` (`sha256:2648b731…`, SGLang `22b626be16`) | the same image, built by `Dockerfile` |
-| Triton | ROCm Triton 3.8.0 | facebookexperimental/triton `0e44fb48` (3.9.0+fb, provides TLX and `triton.tlx.ops`) |
+| Triton | ROCm Triton 3.8.0 | facebookexperimental/triton `1cca9bb3` (3.9.0+fb, provides TLX and `triton.tlx.ops`) |
 | SGLang | `22b626be16` | this branch: `22b626be16` + `rocm_muse_spark/tlx_ops.py` and one branch per kernel call site |
-| Environment | none | the `SGLANG_TLX_*` switches below |
+| Environment | none | the `SGLANG_TLX_*` / `SGLANG_MUSE_TLX_*` switches below |
 
 ROCm, PyTorch, AITER, FlyDSL, the server flags and the benchmark client are the same in both.
 With no switch set, the TLX image runs stock SGLang compiled by the TLX build of Triton
@@ -34,7 +34,7 @@ before each run) and five cold 8K prefills, then prints median TPOT and tokens/s
 
 ## Kernels of the post and their switches
 
-`serve.sh tlx` turns on every TLX kernel of the post:
+`serve.sh tlx` turns on every TLX kernel of the measured configuration (all rows but `moe_mxfp4_a16w4`):
 
 | Kernel (tlx.ops) | Upstream PR | Switch |
 |---|---|---|
@@ -47,9 +47,11 @@ before each run) and five cold 8K prefills, then prints median TPOT and tokens/s
 | `rmsnorm`, `norm_residual_norm`, `rmsnorm_gate` | #5062, #5069, #5126 | `SGLANG_TLX_NORM_RESIDUAL_NORM`, `SGLANG_TLX_RMSNORM_GATE` |
 | `mm` decode plans | #5229, #4720 | `SGLANG_TLX_MM`, `SGLANG_TLX_QKV` |
 | `all_reduce` + cooperative boundary (up to 8 rows) | #5232 | `SGLANG_TLX_ALL_REDUCE` |
+| `tpmoe_mxfp4` (with `moe_finalize_sharded`, `moe_mxfp4_mids_all_gather`) | #5558, #5559, #5560, #5561 | `SGLANG_MUSE_TLX_TPMOE`, `SGLANG_MUSE_TLX_UNIT_ORDER=count` |
 
-`SGLANG_TLX_MOE_SORT_QUANT` (not used by `serve.sh`) applies only to the stock A4W4 expert path, which
-`SGLANG_TLX_MOE_A16W4` replaces.
+`SGLANG_TLX_MOE_A16W4` is not set by `serve.sh tlx`: `tpmoe_mxfp4` serves the decode experts and prefill
+experts stay on the stock A4W4 path, which is faster at prefill sizes. `SGLANG_TLX_MOE_SORT_QUANT` (not used by
+`serve.sh`) applies only to the stock A4W4 expert path.
 
 ## Switches
 
@@ -70,8 +72,11 @@ All off by default, read once when the server starts. A hook runs only on gfx950
 | `SGLANG_TLX_MOE_FRONT` | `moe_router_topk_align` | router + top-k + expert alignment | 1–64 rows |
 | `SGLANG_TLX_MOE_SORT_QUANT` | `moe_mxfp4_sort_quant` | A4W4 MoE sort + MXFP4 quantization | 1–64 rows |
 | `SGLANG_TLX_MOE_A16W4` | `moe_mxfp4_a16w4` | A4W4 experts | MXFP4 layers |
+| `SGLANG_MUSE_TLX_TPMOE` | `tpmoe_mxfp4` | decode MoE block: sort/quant, expert GEMMs, finalize, unpooler, all-reduce, next norm boundary | decode, 1–64 rows (`SGLANG_MUSE_TLX_TPMOE_{MIN,MAX}_ROWS`), layers 1–60 |
 
 Numerics: `MOE_A16W4` keeps expert activations in BF16 (stock A4W4 quantizes them to MXFP4) and
 keeps a second, natural-layout copy of the expert weights; `MOE_FRONT` may differ from stock routing
 weights in the last bit; `ALL_REDUCE` and `NORM_RESIDUAL_NORM` produce no FP8 copy of the boundary
-output; `PREFILL_ATTN` keeps the query in BF16.
+output; `PREFILL_ATTN` keeps the query in BF16. `TPMOE` keeps a tensor-parallel copy of the experts next to the
+expert-parallel one that prefill uses (about 51 GB more weights per GPU, smaller KV-cache pool) and sums each
+expert's partial outputs across GPUs before the per-expert norm.
