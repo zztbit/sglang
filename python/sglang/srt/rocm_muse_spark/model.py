@@ -91,6 +91,7 @@ from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
     mxfp4_moe,
     router_pooler,
+    tlx_ops,
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
     FUSED_QKV_CACHE,
@@ -583,6 +584,8 @@ def _dense_linear(
     if prefill_fp8 and fp8_prefill_gemm_applies(x, linear.small_m_fp8_weight):
         xq, xs = x_fp8 if x_fp8 is not None else quantize_rows_fp8(x)
         return fp8_prefill_gemm(xq, xs, linear.small_m_fp8_weight)
+    if tlx_ops.mm_applies(x, linear.weight, linear.bias):
+        return tlx_ops.mm(x, linear.weight)
     if _DENSE_TILED and linear.bias is None and rowmajor_gemm_applies(x, linear.weight):
         return rowmajor_gemm(x, linear.weight)
     tiled = getattr(linear, "small_m_tiled_weight", None)
@@ -798,19 +801,35 @@ class MuseSpark1xAttention(nn.Module):
         forward_batch: ForwardBatch,
         reduce: bool = True,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        o_proj_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``x_fp8`` = (per-row FP8 copy, scales) of ``hidden_states`` from the boundary kernel: the QKV projection
-        runs on the FP8 weight copy when both exist for this width."""
+        runs on the FP8 weight copy when both exist for this width. ``o_proj_out``: write this rank's output
+        projection partial (no reduction) into this buffer and return it."""
         if hidden_states.shape[0] == 0:
             return hidden_states
         prefill_fp8 = _prefill_fp8_rows(forward_batch, hidden_states.shape[0])
         # Decode / verify: the fused QK-norm / RoPE kernels also store K/V into
         # the FP8 cache, so the attention layer must not store them again.
         projected = (
-            qkv_proj_norm_rope_kv_write(self, positions, hidden_states, forward_batch)
-            if FUSED_QKV_CACHE and QK_ROPE_CACHE and _USE_FUSED_QK_NORM
+            tlx_ops.qkv_norm_rope_kv_write(
+                self, positions, hidden_states, forward_batch
+            )
+            if tlx_ops.QKV
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
             else None
         )
+        if projected is None:
+            projected = (
+                qkv_proj_norm_rope_kv_write(
+                    self, positions, hidden_states, forward_batch
+                )
+                if FUSED_QKV_CACHE and QK_ROPE_CACHE and _USE_FUSED_QK_NORM
+                else None
+            )
         if projected is not None:
             q, k, v, o_gate = projected
             kv_written = True
@@ -840,10 +859,16 @@ class MuseSpark1xAttention(nn.Module):
                 q, k, v = qkv.split(split_sizes, dim=-1)
                 o_gate = None
             fused_qk = (
-                qk_norm_rope_kv_write(self, positions, q, k, v, forward_batch)
-                if QK_ROPE_CACHE and _USE_FUSED_QK_NORM
+                tlx_ops.qk_norm_rope_kv_write(self, positions, q, k, v, forward_batch)
+                if tlx_ops.QK_NORM_ROPE
                 else None
             )
+            if fused_qk is None:
+                fused_qk = (
+                    qk_norm_rope_kv_write(self, positions, q, k, v, forward_batch)
+                    if QK_ROPE_CACHE and _USE_FUSED_QK_NORM
+                    else None
+                )
             kv_written = fused_qk is not None
             q, k = fused_qk if kv_written else self.qk_norm_rope(positions, q, k)
         defer = (
@@ -854,13 +879,28 @@ class MuseSpark1xAttention(nn.Module):
             )
             and self._fused_o_norm_gate.merges_verify_partials()
         )
+        offer_gate = (
+            tlx_ops.PAGED_DECODE
+            and forward_batch.forward_mode.is_decode()
+            and self._fused_o_norm_gate.tlx_decode_foldable(o_gate)
+        )
+        if offer_gate:
+            tlx_ops.NORM_GATE.gate = o_gate
+            tlx_ops.NORM_GATE.eps = self._fused_o_norm_gate.eps
+            tlx_ops.NORM_GATE.done = False
         VERIFY_REDUCE_DEFERRAL.requested = defer
         try:
             output = self.attn(q, k, v, forward_batch, save_kv_cache=not kv_written)
         finally:
             VERIFY_REDUCE_DEFERRAL.requested = False
+            if offer_gate:
+                tlx_ops.NORM_GATE.gate = None
         state = VERIFY_REDUCE_DEFERRAL.take() if defer else None
-        if state is not None:
+        if offer_gate and tlx_ops.NORM_GATE.done:
+            # The TLX paged decode applied the norm-gate in its reduce.
+            tlx_ops.NORM_GATE.done = False
+            output = output.view(output.shape[0], -1)
+        elif state is not None:
             output = self._fused_o_norm_gate.forward_verify_partials(
                 state, output, o_gate
             )
@@ -871,6 +911,21 @@ class MuseSpark1xAttention(nn.Module):
             xq, xs = quantize_rows_fp8(output)
             output = fp8_prefill_gemm(xq, xs, o_fp8)
             # RowParallelLinear's reduction for this attention-TP layer (no symmetric memory, no DP attention here).
+            if reduce and self.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            return output
+        if o_proj_out is not None:
+            if tlx_ops.mm_applies(output, self.o_proj.weight, self.o_proj.bias) or (
+                tlx_ops.ALL_REDUCE
+                and tlx_ops.mm_shape_planned(
+                    output, self.o_proj.weight, self.o_proj.bias
+                )
+            ):
+                return tlx_ops.mm(output, self.o_proj.weight, out=o_proj_out)
+            partial, _ = self.o_proj(output, skip_all_reduce=True)
+            return o_proj_out.copy_(partial)
+        if tlx_ops.mm_applies(output, self.o_proj.weight, self.o_proj.bias):
+            output = tlx_ops.mm(output, self.o_proj.weight)
             if reduce and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)
             return output
@@ -1266,6 +1321,7 @@ class MuseSpark1xMoE(nn.Module):
             x_fp8=x_fp8,
             prefill_fp8=prefill_fp8,
             defer_norm=defer_norm,
+            allow_tlx_front=sp is None and not target_verify,
         )
         rows = topk_ids.shape[0] if sp is None else sp.padded
         use_a4w4 = self.uses_a4w4(rows, target_verify)
@@ -1388,6 +1444,14 @@ class MuseSpark1xMoE(nn.Module):
         return self.unpool(output, prefill_fp8=prefill_fp8)
 
     def _router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            tlx_ops.ROUTER_GEMM
+            and self.router_weight_ek is not None
+            and hidden_states.shape[0] >= tlx_ops.ROUTER_GEMM_MIN_ROWS
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            tlx_ops.note("router_gemm", hidden_states.shape[0])
+            return tlx_ops.tlx_ops().router_gemm(hidden_states, self.router_weight_ek)
         if self.router_weight_ek is not None and router_gemm_tlx_supported(
             hidden_states, self.router_weight_ek
         ):
@@ -1414,10 +1478,37 @@ class MuseSpark1xMoE(nn.Module):
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         prefill_fp8: bool = False,
         defer_norm: bool = False,
+        allow_tlx_front: bool = False,
     ):
         """Router top-k, the expert input (pooler + pre-expert norm) of these rows and, when ``quantize_a4`` and
         the shared epilogue runs, that input's compact A4 MXFP4 form (else None). ``x_fp8`` / ``prefill_fp8`` as in
-        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it)."""
+        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it).
+        ``allow_tlx_front``: these rows stay local (no sequence-parallel gather), so the TLX routing front end may
+        serve them and keep its expert-aligned slot order for the experts."""
+        self._tlx_front_alignment = None
+        if (
+            allow_tlx_front
+            and not quantize_a4
+            and not defer_norm
+            and tlx_ops.moe_front_applies(self, hidden_states)
+        ):
+            topk_scores, topk_ids, self._tlx_front_alignment = tlx_ops.moe_front(
+                self, hidden_states
+            )
+            expert_input = (
+                _dense_linear(
+                    hidden_states,
+                    self.pre_expert_proj,
+                    max_m=128,
+                    prefill_fp8=prefill_fp8,
+                    x_fp8=x_fp8,
+                )
+                if self.pre_expert_proj is not None
+                else hidden_states
+            )
+            if self.pre_expert_norm is not None:
+                expert_input = self._apply_pre_expert_norm(expert_input)
+            return topk_scores, topk_ids, expert_input, None
         if (
             router_pooler.SHARED_ROUTER_POOLER
             and _USE_ROUTER_GEMV
@@ -1455,8 +1546,15 @@ class MuseSpark1xMoE(nn.Module):
             else hidden_states
         )
         if self.pre_expert_norm is not None and not defer_norm:
-            expert_input = self.pre_expert_norm(expert_input)
+            expert_input = self._apply_pre_expert_norm(expert_input)
         return topk_scores, topk_ids, expert_input, None
+
+    def _apply_pre_expert_norm(self, x: torch.Tensor) -> torch.Tensor:
+        if tlx_ops.NORM_RESIDUAL_NORM:
+            weight = self.pre_expert_norm._get_effective_weight()
+            if tlx_ops.rmsnorm_applies(x, weight):
+                return tlx_ops.rmsnorm(x, weight, self.pre_expert_norm.eps)
+        return self.pre_expert_norm(x)
 
     def uses_compact_a4(self, rows: int, target_verify: bool) -> bool:
         return (
@@ -1473,6 +1571,15 @@ class MuseSpark1xMoE(nn.Module):
     def uses_a4w4(self, rows: int, target_verify: bool) -> bool:
         if getattr(self.experts, "gfx1250_a8w4", None) is not None:
             return True
+        if (
+            tlx_ops.MOE_A16W4
+            and self.mxfp4_checkpoint
+            and not target_verify
+            and not self.experts.native_dropped
+            and tlx_ops.MOE_A16W4_MIN_ROWS <= rows <= tlx_ops.MOE_A16W4_MAX_ROWS
+        ):
+            # SGLANG_TLX_MOE_A16W4 serves these rows from BF16 expert inputs.
+            return False
         if not (
             mxfp4_moe.A4W4_ENABLED
             and self.mxfp4_checkpoint
@@ -1498,6 +1605,32 @@ class MuseSpark1xMoE(nn.Module):
         """This rank's experts over all given rows; per-token partial sums before the TP reduction. ``routed_mx``:
         the gathered packed rows (``sp_gather_routed_mx(mx=True)``) in place of ``expert_input``; ``push``: the
         gfx1250 finalize pushes the sums to their owners (``mxfp4_moe.run_gfx1250_a8w4``)."""
+        alignment = getattr(self, "_tlx_front_alignment", None)
+        self._tlx_front_alignment = None
+        if (
+            self.mxfp4_checkpoint
+            and routed_mx is None
+            and push is None
+            and tlx_ops.moe_a16w4_applies(
+                self.experts, expert_input, topk_ids, target_verify
+            )
+        ):
+            norm_weight, gain, has_norm = _post_expert_norm_args(self.post_expert_norm)
+            # The TLX finalize reads a missing weight as "no post-norm", not as an unweighted norm.
+            if not has_norm or norm_weight is not None:
+                eps = float(self.post_expert_norm.eps) if has_norm else 0.0
+                out = None
+                if alignment is not None:
+                    out = tlx_ops.moe_a16w4_aligned(
+                        expert_input, topk_scores, topk_ids, alignment, self.experts,
+                        self.local_expert_start, norm_weight, eps, gain,
+                    )  # fmt: skip
+                if out is None:
+                    out = tlx_ops.moe_a16w4(
+                        expert_input, topk_scores, topk_ids, self.experts,
+                        self.local_expert_start, norm_weight, eps, gain,
+                    )  # fmt: skip
+                return out
         if use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is not None:
             norm_weight, gain, has_norm = _post_expert_norm_args(self.post_expert_norm)
             assert has_norm and norm_weight is not None
@@ -1677,13 +1810,37 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 reduce=False,
             )
             attn_output = sp_reduce_scatter(partial, sp.padded, push=sp.verify)
+        elif (
+            forward_batch.forward_mode.is_decode()
+            and self.self_attn.tp_size > 1
+            and tlx_ops.all_reduce_applies(attn_input.shape[0], stream.shape[1])
+            and self._fused_attn_boundary.tlx_boundary_supported(stream)
+        ):
+            # SGLANG_TLX_ALL_REDUCE: the output projection writes its partial into the all-reduce workspace and one
+            # launch reduces it over the ranks and runs the attention boundary.
+            partial = self.self_attn(
+                positions,
+                attn_input,
+                forward_batch,
+                reduce=False,
+                x_fp8=attn_input_fp8,
+                o_proj_out=tlx_ops.all_reduce_input(
+                    attn_input.shape[0], stream.shape[1]
+                ),
+            )
+            attn_output = None
+            ffn_input, stream = self._fused_attn_boundary.forward_tlx_all_reduce(
+                stream, partial
+            )
         else:
             attn_output = self.self_attn(
                 positions, attn_input, forward_batch, x_fp8=attn_input_fp8
             )
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
-        if (
+        if attn_output is None:
+            pass  # the fused all-reduce above already ran the attention boundary
+        elif (
             _DENSE_FP8
             and self.is_moe_layer
             and (
@@ -2055,10 +2212,10 @@ def _monokernel_backend() -> str | None:
 
 def _a4w4_keeps_native(experts: list) -> bool:
     """Whether the MoE layers keep the stored MXFP4 layout beside the a4w4 preshuffled copy. Compact A4 and a4w4
-    both read the preshuffled copy, so the stored one stays only for a monokernel backend (its expert kernels read
-    the stored layout) and only when it fits above the reserve on every TP rank. Dropping it frees the second copy
-    for the KV pool (TP8: about 52 GB per rank, TP4: about 103 GB)."""
-    if _monokernel_backend() is None:
+    both read the preshuffled copy, so the stored one stays only for a monokernel backend or SGLANG_TLX_MOE_A16W4
+    (their expert kernels read the stored layout) and only when it fits above the reserve on every TP rank.
+    Dropping it frees the second copy for the KV pool (TP8: about 52 GB per rank, TP4: about 103 GB)."""
+    if _monokernel_backend() is None and not tlx_ops.MOE_A16W4:
         logger.info(
             "Muse MXFP4 experts: a4w4 preshuffled copy only (%d layers, no monokernel backend)",
             len(experts),
@@ -2513,10 +2670,17 @@ class MuseSparkTextForCausalLM(nn.Module):
         if router_pooler.JOINT_ROUTER_POOLER:
             for moe in moe_layers:
                 router_pooler.prepare_joint_router_pooler(moe)
-        if _TLX_ROUTER_GEMM:
+        if _TLX_ROUTER_GEMM or (
+            (tlx_ops.ROUTER_GEMM or tlx_ops.MOE_FRONT) and tlx_ops.available()
+        ):
             for moe in moe_layers:
                 if moe.router_in_fp32:
                     moe.router_weight_ek = moe.router.weight.data.t().contiguous()
+        if tlx_ops.ALL_REDUCE and get_parallel().tp_size > 1:
+            tlx_ops.make_all_reduce_workspace(
+                self.model.layers[0].self_attn.o_proj.weight.shape[0],
+                get_parallel().tp_group.device_group,
+            )
         if mxfp4_moe.GFX1250_A8W4:
             for moe in moe_layers:
                 if isinstance(moe.experts, MuseSpark1xMxfp4Experts):

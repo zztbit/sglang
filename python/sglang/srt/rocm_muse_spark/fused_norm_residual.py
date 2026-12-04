@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
-from sglang.srt.rocm_muse_spark import fused_op_tuning
+from sglang.srt.rocm_muse_spark import fused_op_tuning, tlx_ops
 from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp
 from sglang.srt.rocm_muse_spark.layers import (
     MuseSpark1xNormPreservingResidualConnection,
@@ -237,6 +237,54 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             and stream.is_contiguous()
         )
 
+    def tlx_boundary_supported(self, stream: torch.Tensor) -> bool:
+        """Whether tlx.ops' boundary kernels take this boundary's operands: a weight after the pre-norm (not its
+        input-scale form) and a scalar, per-channel or no residual gate."""
+        if self._pre_norm_is_input_scale or stream.dim() != 2:
+            return False
+        self._ensure_cached_weights(torch.bfloat16)
+        if any(
+            mod.has_weight and w.dtype != torch.bfloat16
+            for mod, w in (
+                (self._post_norm, self._cc_post_weight),
+                (self._pre_norm, self._cc_pre_weight),
+            )
+        ):
+            return False
+        if not self._use_residual_gate:
+            return True
+        return (
+            self._cc_alpha.shape == self._cc_beta.shape
+            and self._cc_alpha.numel()
+            in (
+                1,
+                stream.shape[1],
+            )
+        )
+
+    def tlx_boundary_kwargs(self, pre_norm_dtype: torch.dtype | None = None) -> dict:
+        """Operands of tlx.ops.norm_residual_norm for this boundary (BF16 weights, FP32 gate coefficients)."""
+        self._ensure_cached_weights(torch.bfloat16)
+        return dict(
+            post_weight=self._cc_post_weight if self._post_norm.has_weight else None,
+            post_norm_input_scale=self._post_norm_is_input_scale,
+            pre_weight=self._cc_pre_weight if self._pre_norm.has_weight else None,
+            alpha=self._cc_alpha if self._use_residual_gate else None,
+            beta=self._cc_beta if self._use_residual_gate else None,
+            post_eps=self._post_norm.eps,
+            pre_eps=self._pre_norm.eps,
+            pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
+        )
+
+    def forward_tlx_all_reduce(
+        self, stream: torch.Tensor, partial: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(output, new_stream) of this boundary on the sum over the TP ranks of ``partial``, a view of the
+        tlx.ops all-reduce workspace input, in one launch (SGLANG_TLX_ALL_REDUCE)."""
+        return tlx_ops.all_reduce_norm_residual_norm(
+            stream, partial, self.tlx_boundary_kwargs()
+        )
+
     def _ensure_cached_weights(self, branch_dtype: torch.dtype) -> None:
         """Cache the weight tensors the Triton kernel reads (called once)."""
         if hasattr(self, "_weights_cached"):
@@ -313,6 +361,18 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         M, H = branch.shape
 
         self._ensure_cached_weights(branch_dtype)
+
+        if (
+            tlx_ops.NORM_RESIDUAL_NORM
+            and router_dtype is None
+            and not fp8_out
+            and self.tlx_boundary_supported(stream)
+            and tlx_ops.boundary_supported(stream, branch)
+        ):
+            output, new_stream = tlx_ops.norm_residual_norm(
+                stream, branch, self.tlx_boundary_kwargs(pre_norm_dtype)
+            )
+            return output, new_stream, None
 
         if (
             _USE_TLX_BOUNDARY_NORM

@@ -144,6 +144,7 @@ from sglang.kernels.ops.attention.swa_verify_splitkv import (
 from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
     DEFERRAL as _VERIFY_REDUCE_DEFERRAL,
 )
+from sglang.srt.rocm_muse_spark import tlx_ops as _tlx_ops
 
 try:
     from sglang.kernels.ops.attention.muse_verify_balanced import (
@@ -2003,6 +2004,28 @@ class AiterAttnBackend(AttentionBackend):
             o = q_u.new_empty(o_shape, dtype=self.input_dtype)
         else:
             o = o.view(o_shape)
+        if (
+            _tlx_ops.PREFILL_ATTN
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.spec_info is None
+            and not layer.is_cross_attention
+        ):
+            k_tlx = k_cache.view(
+                -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
+            )
+            v_tlx = v_cache.view(
+                -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
+            )
+            if _tlx_ops.prefill_attn_supported(
+                q_u, k_tlx, v_tlx, pt, cu_seqlens_q, uni_window, layer.logit_cap,
+                sinks, k_descale, v_descale,
+            ):  # fmt: skip
+                _tlx_ops.prefill_attn(
+                    q_u, k_tlx, v_tlx, o, cu_seqlens_q, self.forward_metadata.max_q_len,
+                    forward_batch.seq_lens, pt.shape[1] * self.page_size, layer.scaling,
+                    uni_window, pt, k_descale, v_descale,
+                )  # fmt: skip
+                return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         q_descale = None
         # sliding layers take the FP8 extend only on the Gluon kernel (its window variant)
         swa_gluon = (
@@ -5811,6 +5834,54 @@ class AiterAttnBackend(AttentionBackend):
 
             return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _forward_decode_tlx(
+        self,
+        q,
+        k_cache,
+        v_cache,
+        o,
+        layer,
+        forward_batch,
+        page_table,
+        window,
+        max_context_len,
+        k_descale,
+        v_descale,
+    ) -> bool:
+        """One-token decode of a sliding-window (or, within its row cap, full-attention) layer on tlx.ops.paged_attention_decode into ``o``,
+        with the attention output's norm-gate folded in when the model offers it; False when it does not apply."""
+        rows = q.shape[0]
+        q3 = q.view(rows, layer.tp_q_head_num, layer.qk_head_dim)
+        kc = k_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim)
+        vc = v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+        if not _tlx_ops.paged_decode_supported(
+            q3, kc, vc, page_table, forward_batch.seq_lens
+        ):
+            return False
+        gate = _tlx_ops.NORM_GATE.gate
+        if gate is not None and not (
+            layer.v_head_dim == 64
+            and gate.shape == (rows, layer.tp_q_head_num * layer.v_head_dim)
+        ):
+            gate = None
+        _tlx_ops.paged_decode(
+            q3,
+            kc,
+            vc,
+            o.view(rows, layer.tp_q_head_num, layer.v_head_dim),
+            forward_batch.seq_lens,
+            page_table,
+            layer.scaling,
+            window,
+            max_context_len,
+            k_descale,
+            v_descale,
+            out_gate=gate,
+            out_norm_eps=_tlx_ops.NORM_GATE.eps,
+        )
+        _tlx_ops.NORM_GATE.done = gate is not None
+        return True
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -5980,6 +6051,33 @@ class AiterAttnBackend(AttentionBackend):
                         block_table=page_table,
                         k_descale=k_descale,
                         v_descale=v_descale,
+                    )
+                ):
+                    return o
+                if (
+                    _tlx_ops.PAGED_DECODE
+                    and self.use_muse_attention_paths
+                    and (
+                        window_size != (-1, -1)
+                        or q.shape[0] <= _tlx_ops.PAGED_DECODE_FULL_MAX_ROWS
+                    )
+                    and sinks is None
+                    and not layer.logit_cap
+                    and self.forward_metadata.max_q_len == 1
+                    and self.page_size == 16
+                    and self.kv_cache_dtype == fp8_dtype
+                    and self._forward_decode_tlx(
+                        q,
+                        k_cache,
+                        v_cache,
+                        o,
+                        layer,
+                        forward_batch,
+                        page_table,
+                        window_size[0] + 1 if window_size[0] > 0 else 0,
+                        batch_max_kv_len,
+                        k_descale,
+                        v_descale,
                     )
                 ):
                     return o

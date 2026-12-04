@@ -22,7 +22,7 @@ from sglang.kernels.ops.moe.mxfp4_compact_a4_moe import MAX_ROWS as COMPACT_A4_M
 from sglang.kernels.ops.moe.mxfp4_compact_a4_moe import compact_a4_experts
 from sglang.kernels.ops.quantization.mxfp4_quant_rows import mxfp4_quant_rows
 from sglang.srt.environ import envs
-from sglang.srt.rocm_muse_spark import muse_moe_flydsl
+from sglang.srt.rocm_muse_spark import muse_moe_flydsl, tlx_ops
 from sglang.srt.utils.device import is_gfx95_supported
 
 
@@ -198,19 +198,35 @@ def run_a4w4(
     topk = ids.shape[1]
     e_local = experts.num_local_experts
     block_m = 32 if m <= 1024 else 64
-    mask = torch.zeros(256, dtype=torch.int32, device=ids.device)
-    mask[local_start : local_start + e_local] = 1
-    sorted_ids, _, sorted_eids, num_valid, _ = moe_sorting(
-        ids, scores, 256, h, torch.bfloat16, block_m, expert_mask=mask
-    )
-    a1, a1s = quantize_rows(x) if quantized is None else quantized
-    a1s = moe_mxfp4_sort(
-        a1s[:m].view(m, 1, -1),
-        sorted_ids=sorted_ids,
-        num_valid_ids=num_valid,
-        token_num=m,
-        block_size=block_m,
-    )
+    if tlx_ops.sort_quant_applies(x, ids, e_local, quantized):
+        a1, sorted_ids, sorted_eids, num_valid, a1s = (
+            tlx_ops.tlx_ops().moe_mxfp4_sort_quant(
+                x,
+                ids,
+                num_local_experts=e_local,
+                local_expert_start=int(local_start),
+                num_experts=256,
+                block_m=32,
+            )
+        )
+        from aiter import dtypes as _aiter_dtypes
+
+        a1 = a1.view(_aiter_dtypes.fp4x2)
+        a1s = a1s.view(_aiter_dtypes.fp8_e8m0)
+    else:
+        mask = torch.zeros(256, dtype=torch.int32, device=ids.device)
+        mask[local_start : local_start + e_local] = 1
+        sorted_ids, _, sorted_eids, num_valid, _ = moe_sorting(
+            ids, scores, 256, h, torch.bfloat16, block_m, expert_mask=mask
+        )
+        a1, a1s = quantize_rows(x) if quantized is None else quantized
+        a1s = moe_mxfp4_sort(
+            a1s[:m].view(m, 1, -1),
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid,
+            token_num=m,
+            block_size=block_m,
+        )
     a2, a2s = flydsl_moe_stage1(
         a1,
         w1s,
