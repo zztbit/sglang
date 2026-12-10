@@ -91,6 +91,7 @@ from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
     mxfp4_moe,
     router_pooler,
+    tlx_monokernel,
     tlx_ops,
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
@@ -2152,20 +2153,39 @@ class MuseSpark1xModel(nn.Module):
                 and not sp.verify
                 else contextlib.nullcontext()
             )
+            mono = getattr(self, "tlx_monokernel", None)
+            shape = (
+                mono.step_shape(forward_batch, stream.shape[0])
+                if mono is not None and sp is None
+                else None
+            )
             with tuned:
                 for i, layer in enumerate(self.layers):
-                    stream, attn_input, attn_input_fp8 = layer(
-                        positions,
-                        stream,
-                        forward_batch,
-                        attn_input=attn_input,
-                        ffn_boundary=self._ffn_boundaries[i],
-                        pre_norm_dtype=final_pre_norm_dtype if i == last else None,
-                        sp=sp,
-                        attn_input_fp8=attn_input_fp8,
-                    )
+                    if shape is not None and i in mono.layers:
+                        stream, attn_input = mono.launch(
+                            i,
+                            stream,
+                            attn_input,
+                            forward_batch,
+                            shape,
+                            whole_rows=i in self.layers_to_capture,
+                        )
+                        attn_input_fp8 = None
+                    else:
+                        stream, attn_input, attn_input_fp8 = layer(
+                            positions,
+                            stream,
+                            forward_batch,
+                            attn_input=attn_input,
+                            ffn_boundary=self._ffn_boundaries[i],
+                            pre_norm_dtype=final_pre_norm_dtype if i == last else None,
+                            sp=sp,
+                            attn_input_fp8=attn_input_fp8,
+                        )
                     if i in self.layers_to_capture:
                         aux_hidden_states.append(stream.to(torch.bfloat16))
+            if shape is not None:
+                mono.end_step()
             # == self.norm(norm_input).to(bf16) from the last boundary
             hidden_states = attn_input
             if sp is not None:
@@ -2245,7 +2265,7 @@ def _a4w4_keeps_native(experts: list) -> bool:
     both read the preshuffled copy, so the stored one stays only for a monokernel backend or SGLANG_TLX_MOE_A16W4
     (their expert kernels read the stored layout) and only when it fits above the reserve on every TP rank.
     Dropping it frees the second copy for the KV pool (TP8: about 52 GB per rank, TP4: about 103 GB)."""
-    if _monokernel_backend() is None and not tlx_ops.MOE_A16W4:
+    if _monokernel_backend() is None and not tlx_ops.MOE_A16W4 and not tlx_monokernel.ENABLED:
         logger.info(
             "Muse MXFP4 experts: a4w4 preshuffled copy only (%d layers, no monokernel backend)",
             len(experts),
@@ -2689,6 +2709,8 @@ class MuseSparkTextForCausalLM(nn.Module):
                 + ", ".join(f"{p}.{proj}" for p, proj in sorted(self._nvfp4_pending))
             )
         self.post_load_weights()
+        if tlx_monokernel.ENABLED:
+            tlx_monokernel.attach(self)
 
     @torch.no_grad()
     def post_load_weights(self) -> None:

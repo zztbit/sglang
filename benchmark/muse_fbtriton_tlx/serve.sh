@@ -23,11 +23,19 @@ TLX_SWITCHES=(
   SGLANG_TLX_ALL_REDUCE=1         # all_reduce + cooperative boundary
   SGLANG_MUSE_TLX_TPMOE=1         # tpmoe_mxfp4: TP experts + FFN boundary, decode 1-64 rows
   SGLANG_MUSE_TLX_UNIT_ORDER=count
+  SGLANG_MUSE_TLX_K2=1            # mm_all_reduce_norm_residual_norm with route=: o_proj to routing in one launch
+  SGLANG_TLX_MOE_SORT_QUANT=1     # moe_mxfp4_sort_quant
+  SGLANG_TLX_QKV_ROWS=1-64
+  SGLANG_TLX_PAGED_DECODE_FULL_MAX_ROWS=1073741824
+  SGLANG_TLX_RMSNORM_GATE_MIN_ROWS=1
+  SGLANG_TLX_ALL_REDUCE_MAX_ROWS=64
+  SGLANG_TLX_MONOKERNEL=1         # muse_decode_monokernel: layers 1-60 in one launch per GPU
+  SGLANG_TLX_MONOKERNEL_WIDTHS=1,2,4,8
 )
 case $CFG in
-  stock) IMAGE=$STOCK_IMAGE; SW=() ;;
-  control) IMAGE=$TLX_IMAGE; SW=() ;;
-  tlx) IMAGE=$TLX_IMAGE; SW=("${TLX_SWITCHES[@]}") ;;
+  stock) IMAGE=$STOCK_IMAGE; SW=(); MEM=0.85 ;;
+  control) IMAGE=$TLX_IMAGE; SW=(); MEM=0.85 ;;
+  tlx) IMAGE=$TLX_IMAGE; SW=("${TLX_SWITCHES[@]}"); MEM=0.86 ;;
   *) echo "unknown configuration $CFG"; exit 2 ;;
 esac
 # Cap BLAS / OpenMP threads: on hosts with many cores each server process would otherwise start one thread per core.
@@ -40,7 +48,7 @@ $DOCKER run -d --name muse-$CFG --network host --ipc host --pids-limit -1 --devi
   "${ENVS[@]}" "$IMAGE" \
   python3 -m sglang.launch_server --model-path /models/mxfp4 --tp-size 8 --ep-size 8 \
     --attention-backend aiter --page-size 16 --kv-cache-dtype fp8_e4m3 --context-length 32768 \
-    --mem-fraction-static 0.85 --max-running-requests 128 --swa-full-tokens-ratio 0.2 \
+    --mem-fraction-static $MEM --max-running-requests 128 --swa-full-tokens-ratio 0.2 \
     --prefill-decode-interval 20 --scheduler-recv-interval 20 --tokenizer-worker-num 4 \
     --reasoning-parser muse --tool-call-parser muse --admin-api-key repro --port "$PORT"
 echo "waiting for muse-$CFG on port $PORT ..."
